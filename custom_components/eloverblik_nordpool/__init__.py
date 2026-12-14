@@ -443,6 +443,12 @@ class EloverblikCoordinator(DataUpdateCoordinator):
     def _make_metadata(
         self, stat_id: str, name: str, unit: str
     ) -> StatisticMetaData:
+        unit_class: str | None
+        if unit in ("kWh", "Wh", "MWh", "GJ"):
+            unit_class = "energy"
+        else:
+            unit_class = None
+
         return StatisticMetaData(
             has_mean=False,
             has_sum=True,
@@ -450,6 +456,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             name=name,
             source=DOMAIN,
             statistic_id=stat_id,
+            unit_class=unit_class,
             unit_of_measurement=unit,
         )
 
@@ -682,7 +689,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         from_str = start_date.strftime("%Y-%m-%d")
         to_str   = today.strftime("%Y-%m-%d")
 
-        _LOGGER.warning(
+        _LOGGER.info(
             "Eloverblik: backfilling cost statistics from %s to %s",
             from_str, to_str,
         )
@@ -714,7 +721,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             key = (local_dt.strftime("%Y-%m-%d"), local_dt.hour)
             cons_index[key] = kwh
 
-        _LOGGER.warning(
+        _LOGGER.info(
             "Eloverblik: fetched %d consumption hours across %d days for cost backfill",
             len(cons_index),
             len({k[0] for k in cons_index}),
@@ -768,7 +775,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
 
             cur += timedelta(days=1)
 
-        _LOGGER.warning(
+        _LOGGER.info(
             "Eloverblik: cost backfill complete — %d days stored, "
             "running total %.2f DKK",
             days_stored, running_sum,
