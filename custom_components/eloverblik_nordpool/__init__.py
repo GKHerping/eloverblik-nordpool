@@ -450,7 +450,6 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             unit_class = None
 
         return StatisticMetaData(
-            has_mean=False,
             has_sum=True,
             mean_type=StatisticMeanType.NONE,
             name=name,
