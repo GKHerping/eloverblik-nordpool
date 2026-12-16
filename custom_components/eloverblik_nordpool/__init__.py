@@ -480,13 +480,19 @@ class EloverblikCoordinator(DataUpdateCoordinator):
     def _make_metadata(
         self, stat_id: str, name: str, unit: str
     ) -> StatisticMetaData:
+        unit_class: str | None
+        if unit in ("kWh", "Wh", "MWh", "GJ"):
+            unit_class = "energy"
+        else:
+            unit_class = None
+
         return StatisticMetaData(
-            has_mean=False,
             has_sum=True,
             mean_type=StatisticMeanType.NONE,
             name=name,
             source=DOMAIN,
             statistic_id=stat_id,
+            unit_class=unit_class,
             unit_of_measurement=unit,
             unit_class="energy" if unit == "kWh" else None,
         )
