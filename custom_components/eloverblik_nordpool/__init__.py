@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 import asyncio
 import logging
+import uuid
+import copy
 import math
 import zoneinfo
 
@@ -11,7 +13,7 @@ import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMetaData, StatisticMeanType
@@ -95,15 +97,18 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             hass,
             _LOGGER,
             name=DOMAIN,
-            update_interval=timedelta(minutes=1),
+            update_interval=None,
         )
         self._entry = entry
         self._worker = None
+        self._price_worker = None
+        self._price_lock = asyncio.Lock()
+        self._save_lock = asyncio.Lock()
+        self._saved_snapshot = None
         self._loaded = False
         self._cache = {}
         self._access_token = None
         self._token_until = 0
-        self._chunk_days = _FETCH_CHUNK_DAYS
         self.config = entry.data
         mp_id = entry.data["metering_point_id"]
         self.stat_id_consumption = f"{DOMAIN}:consumption_{mp_id}"
@@ -126,7 +131,9 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         if self._access_token and datetime.now(_UTC).timestamp() < self._token_until:
             return self._access_token
         headers = {"Authorization": f"Bearer {self.config['refresh_token']}"}
+        _LOGGER.info("Eloverblik GET %s/token (credentials omitted)", ELOVERBLIK_BASE)
         async with session.get(f"{ELOVERBLIK_BASE}/token", headers=headers) as resp:
+            _LOGGER.info("Eloverblik token response HTTP %s (body omitted)", resp.status)
             resp.raise_for_status()
             self._access_token = (await resp.json())["result"]
             self._token_until = datetime.now(_UTC).timestamp() + 23.5 * 3600
@@ -145,16 +152,6 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         except (ValueError, TypeError):
             return None
 
-    @staticmethod
-    def _date_range(from_str: str, to_str: str) -> list[str]:
-        """Return every date string from from_str to to_str inclusive."""
-        out = []
-        cur = datetime.strptime(from_str, "%Y-%m-%d").date()
-        end = datetime.strptime(to_str, "%Y-%m-%d").date()
-        while cur <= end:
-            out.append(cur.strftime("%Y-%m-%d"))
-            cur += timedelta(days=1)
-        return out
     
     def _update_recent_hourly(self, pts: list[tuple[datetime, float]]) -> None:
         """
@@ -190,28 +187,37 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 "meteringPoint": [self.config["metering_point_id"]]
             }
         }
-        async with session.post(
-            f"{ELOVERBLIK_BASE}/meterdata/gettimeseries"
-            f"/{from_date}/{to_date}/Hour",
-            headers=headers,
-            json=mp_body,
-        ) as resp:
+        start, end = date.fromisoformat(from_date), date.fromisoformat(to_date)
+        if not start < end <= datetime.now(_DK_TZ).date():
+            raise ValueError(f"Invalid consumption interval: {start} to {end}")
+        url = f"{ELOVERBLIK_BASE}/meterdata/gettimeseries/{from_date}/{to_date}/Hour"
+        correlation = str(uuid.uuid4())
+        request_headers = {**headers, "Accept": "application/json",
+                           "X-User-Correlation-ID": correlation}
+        _LOGGER.info("Eloverblik POST %s body=%s correlation=%s", url, mp_body, correlation)
+        async with session.post(url, headers=request_headers, json=mp_body) as resp:
+            raw = await resp.text()
+            server_id = resp.headers.get("X-Correlation-ID")
+            # Never log authorization headers or token responses.
+            for secret in (self.config.get("refresh_token"), self._access_token):
+                if secret:
+                    raw = raw.replace(secret, "[REDACTED]")
+            _LOGGER.info("Eloverblik response POST %s HTTP %s correlation=%s server=%s",
+                         url, resp.status, correlation, server_id)
+            _LOGGER.debug("Eloverblik response body %s: %s", url, raw)
+            if resp.status >= 400:
+                _LOGGER.warning("Eloverblik HTTP failure %s status=%s body=%s", url, resp.status, raw[:4000])
             resp.raise_for_status()
             ts_data = await resp.json()
-
-        if not isinstance(ts_data, dict):
-            return []
-
-        result = ts_data.get("result") or []
-        if not result or not isinstance(result[0], dict):
-            return []
-
-        if result[0].get("success") is not True:
-            code = result[0].get("errorCode")
-            if code in (30015, 30018):
-                _LOGGER.info("No data for %s–%s (Eloverblik %s); skipping", from_date, to_date, code)
+        result = ts_data.get("result") if isinstance(ts_data, dict) else None
+        if not isinstance(result, list) or not result or not isinstance(result[0], dict) or result[0].get("success") is not True:
+            _LOGGER.warning("Eloverblik API failure POST %s body=%s correlation=%s server=%s response=%s",
+                            url, mp_body, correlation, server_id, raw[:4000])
+            item = result[0] if isinstance(result, list) and result and isinstance(result[0], dict) else {}
+            if str(item.get("errorCode")) in ("30015", "30018"):
+                _LOGGER.info("No data for %s–%s (Eloverblik %s); will recheck as needed", from_date, to_date, item.get("errorCode"))
                 return []
-            raise RuntimeError(f"Eloverblik error {code}: {result[0].get('errorText')}")
+            raise RuntimeError(f"Eloverblik error {item.get('errorCode')}: {item.get('errorText')} | POST {url}")
 
         market_doc = result[0].get("MyEnergyData_MarketDocument") or {}
         time_series = market_doc.get("TimeSeries") or []
@@ -323,10 +329,6 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         return [round(v, 6) for v in combined]
 
     # today's tariffs (for live price sensor)
-    def _parse_charges_today(self, charges_data: dict) -> list[float]:
-        return self._parse_charges_for_date(
-            charges_data, datetime.now(_DK_TZ).date()
-        )
 
     # ------------------------------------------------------------------
     # Nord Pool price fetch (hourly, via action API)
@@ -343,105 +345,13 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             raise UpdateFailed("Nord Pool config entry has no areas configured")
         return areas[0]
     
-    def _get_nordpool_tz(self) -> zoneinfo.ZoneInfo:
-        """Return timezone matching the configured Nord Pool area."""
-        area = self._nordpool_area().upper()
-        if area in ("FI", "EE", "LV", "LT"):
-            return zoneinfo.ZoneInfo("Europe/Helsinki")
-        # DK/NO/SE/others use CET/CEST
-        return _DK_TZ
         
-    async def _fetch_nordpool_prices(
-        self, date_str: str, area: str
-    ) -> list[float | None]:
-        """
-        Fetch spot prices for one date via nordpool.get_prices_for_date.
-
-        Nord Pool has transitioned to 15-minute MTU so the response contains
-        up to 96 entries per day (4 per hour).  We group by Copenhagen local
-        hour and average the slots within each hour to produce a single
-        DKK/kWh value per hour.
-
-        Prices in the response are DKK/MWh — divided by 1000 for DKK/kWh.
-        Raises RuntimeError if the action fails (e.g. tomorrow not yet published).
-        """
-        try:
-            response = await self.hass.services.async_call(
-                "nordpool",
-                "get_prices_for_date",
-                {
-                    "config_entry": self.config["nordpool_config_entry_id"],
-                    "date": date_str,
-                },
-                blocking=True,
-                return_response=True,
-            )
-        except Exception as err:
-            raise RuntimeError(
-                f"nordpool.get_prices_for_date failed for {date_str}: {err}"
-            ) from err
-
-        if not response:
-            raise RuntimeError(f"Empty response from Nord Pool for {date_str}")
-
-        # Locate area data — try exact match then case-insensitive fallback
-        area_data = response.get(area)
-        if area_data is None:
-            for key, val in response.items():
-                if key.upper() == area.upper():
-                    area_data = val
-                    break
-
-        if not area_data:
-            raise RuntimeError(
-                f"Area '{area}' not found in Nord Pool response for {date_str}. "
-                f"Available keys: {list(response.keys())}"
-            )
-
-        # Bucket all 15-min (or hourly) slots by Copenhagen local hour,
-        # then average to produce one DKK/kWh value per hour.
-        buckets: dict[int, list[float]] = {}
-        local_tz = self._get_nordpool_tz()
-        for entry in area_data:
-            try:
-                start = datetime.fromisoformat(entry["start"])
-                local_hour = start.astimezone(local_tz).hour
-                price_kwh = float(entry["price"]) / 1000.0
-                buckets.setdefault(local_hour, []).append(price_kwh)
-            except (KeyError, ValueError, TypeError) as err:
-                _LOGGER.debug("Skipping price entry %s: %s", entry, err)
-                continue
-
-        hourly: list[float | None] = [None] * 24
-        for hour, prices in buckets.items():
-            if 0 <= hour < 24 and prices:
-                hourly[hour] = round(sum(prices) / len(prices), 6)
-
-        filled = sum(1 for p in hourly if p is not None)
-        _LOGGER.debug(
-            "Nord Pool prices for %s: %d hours filled from %d slots",
-            date_str, filled, len(area_data),
-        )
-        return hourly
 
     # ------------------------------------------------------------------
     # Price adjustment
     # ------------------------------------------------------------------
 
-    def _adjust(
-        self,
-        spot: float | None,
-        hour: int,
-        grid: list[float],
-        fortjeneste: float,
-        vat: float,
-    ) -> float | None:
-        if spot is None:
-            return None
-        return round((float(spot) + fortjeneste + grid[hour % 24]) * vat, 6)
 
-    def _adjust_list(self, raw, grid, fortjeneste, vat):
-        return [self._adjust(p, h, grid, fortjeneste, vat) for h, p in enumerate(raw)]
 
     # ------------------------------------------------------------------
     # External statistics helpers
@@ -477,6 +387,10 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                     last_ts = datetime.fromtimestamp(float(raw), tz=_UTC)
                 elif isinstance(raw, datetime):
                     last_ts = raw.astimezone(_UTC)
+                elif isinstance(raw, str):
+                    last_ts = datetime.fromisoformat(raw).astimezone(_UTC)
+                elif isinstance(raw, str):
+                    last_ts = datetime.fromisoformat(raw).astimezone(_UTC)
             except (OSError, OverflowError, ValueError):
                 pass
         return last_sum, last_ts
@@ -513,7 +427,7 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         for utc_start, value in sorted(points, key=lambda x: x[0]):
             if new_last is not None and utc_start <= new_last:
                 continue
-            running += value
+            running = round(running + round(value, 4), 4)
             rows.append(StatisticData(
                 start=utc_start,
                 state=round(value, 4),
@@ -557,17 +471,48 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         self._watermarks = data or {}
         self._cache = self._watermarks.setdefault("cache", {})
         self._recent_hourly_consumption = self._cache.get("recent", [None] * 24)
+        # Migrate pending cost dates, not the duplicated consumption payload.
+        pending = self._cache.pop("consumption", {})
+        dirty = set(self._cache.pop("v4_cost_dirty", [])) | set(pending)
+        self._cache.setdefault("v5_cost_dates", [])
+        self._cache["v5_cost_dates"] = sorted(dirty | set(self._cache["v5_cost_dates"]))
         self._loaded = True
 
     async def _save_watermarks(self) -> None:
-        await self._store.async_save(self._watermarks)
+        async with self._save_lock:
+            snapshot = copy.deepcopy(self._watermarks)
+            if snapshot != self._saved_snapshot:
+                await self._store.async_save(snapshot)
+                self._saved_snapshot = snapshot
 
     # All network work is owned by one cancellable worker.
     def start_worker(self):
         self._worker = self._entry.async_create_background_task(
             self.hass, self._run_worker(), "eloverblik_nordpool_import")
 
+        self._price_worker = self._entry.async_create_background_task(
+            self.hass, self._run_price_worker(), "eloverblik_nordpool_prices")
+
+    async def _run_price_worker(self):
+        while True:
+            try:
+                now = datetime.now(_DK_TZ)
+                for day in (now.date(), now.date()+timedelta(days=1)):
+                    if day > now.date() and now.hour < 13:
+                        continue
+                    try:
+                        await self._prices(day, self._nordpool_area())
+                    except Exception as err:
+                        _LOGGER.debug("Price update for %s: %s", day, err)
+                await self.async_request_refresh()
+            except Exception:
+                _LOGGER.exception("Price refresh failed")
+            await asyncio.sleep(max(1, 900 - datetime.now(_UTC).timestamp() % 900))
+
     async def stop_worker(self):
+        if self._price_worker:
+            self._price_worker.cancel()
+            await asyncio.gather(self._price_worker, return_exceptions=True)
         if self._worker:
             self._worker.cancel()
             await asyncio.gather(self._worker, return_exceptions=True)
@@ -579,6 +524,10 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         return [start + timedelta(hours=i) for i in range(int((end-start).total_seconds()/3600))]
 
     async def _prices(self, day, area):
+        async with self._price_lock:
+            return await self._prices_locked(day, area)
+
+    async def _prices_locked(self, day, area):
         key = day.isoformat()
         cache = self._cache.setdefault("prices", {})
         if key in cache:
@@ -609,60 +558,42 @@ class EloverblikCoordinator(DataUpdateCoordinator):
         delay = 60
         while True:
             try:
-                before = tuple(self._watermarks.get(k) for k in ("consumption", "cost"))
-                await self._network_cycle()
+                active = await self._network_cycle()
                 delay = 60
                 await self.async_request_refresh()
-                after = tuple(self._watermarks.get(k) for k in ("consumption", "cost"))
-                target = (datetime.now(_DK_TZ).date()-timedelta(days=1)).isoformat()
-                pause = _IMPORT_PAUSE if before != after and after != (target, target) else _IDLE_PAUSE
-                _LOGGER.info("Import status: consumption=%s cost=%s; next check in %s seconds", *after, pause)
-                await asyncio.sleep(pause)
+                await asyncio.sleep(30 if active else 3600)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
-                _LOGGER.warning("Eloverblik background update failed: %s", err)
-                if isinstance(err, aiohttp.ClientResponseError) and err.status in (429, 503):
-                    delay = max(delay, 60)
-                    try:
-                        delay = max(delay, int(err.headers.get("Retry-After", 0)))
-                    except (ValueError, TypeError, AttributeError):
-                        pass
-                if isinstance(err, aiohttp.ClientResponseError) and err.status == 401:
-                    self._access_token = None
-                if isinstance(err, (asyncio.TimeoutError, aiohttp.ClientResponseError)):
-                    self._chunk_days = max(30, self._chunk_days // 2)
-                _LOGGER.info("Retrying in %s seconds; chunk size %s days", delay, self._chunk_days)
+                if isinstance(err, aiohttp.ClientResponseError):
+                    if err.status == 401:
+                        self._access_token = None
+                    if err.status in (429, 503):
+                        try:
+                            delay = max(delay, int(err.headers.get("Retry-After", 0)))
+                        except (ValueError, TypeError, AttributeError):
+                            pass
+                _LOGGER.warning("V6 import failed: %s; retry in %s seconds", err, delay)
                 await asyncio.sleep(delay)
-                delay = min(delay * 2, 21600)
+                delay = min(delay * 2, 900)
 
-    async def _reconcile(self, stat_id, name, unit, replacements):
-        """Rewrite recent existing rows and their cumulative sums as one batch."""
-        if not replacements:
-            return
-        recorder = get_instance(self.hass)
-        stats = await recorder.async_add_executor_job(
-            lambda: get_last_statistics(self.hass, 200, stat_id, True, {"sum", "state"})
-        )
-        existing = {}
-        for row in stats.get(stat_id, []):
-            raw = row["start"]
-            stamp = (datetime.fromtimestamp(raw, _UTC) if isinstance(raw, (int, float))
-                     else raw.astimezone(_UTC) if isinstance(raw, datetime)
-                     else datetime.fromisoformat(raw).astimezone(_UTC))
-            if row.get("state") is None or row.get("sum") is None:
-                raise RuntimeError("Cannot reconcile statistics without state and sum")
-            existing[stamp] = row
-        if not existing:
-            return
-        first, last = min(existing), max(existing)
-        candidates = {h: round(v, 4) for h, v in replacements.items() if first < h <= last}
-        changed = [h for h, v in candidates.items() if h not in existing or abs(v-existing[h]["state"]) > 0.00005]
+    @staticmethod
+    def _merge_rows(existing, replacements):
+        """Preserve the cumulative baseline and rewrite only the changed suffix."""
+        candidates = {h: round(v, 4) for h, v in replacements.items()}
+        changed = [h for h, v in candidates.items()
+                   if h not in existing or abs(v-existing[h]["state"]) > 0.00005]
         if not changed:
-            return
+            return []
         start = min(changed)
-        anchor = max(h for h in existing if h < start)
-        running = existing[anchor]["sum"]
+        earlier = [h for h in existing if h < start]
+        if earlier:
+            running = existing[max(earlier)]["sum"]
+        elif existing:
+            first = existing[min(existing)]
+            running = first["sum"] - first["state"]
+        else:
+            running = 0.0
         rows = []
         for h in sorted(set(existing) | set(candidates)):
             if h < start:
@@ -670,191 +601,213 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             value = candidates[h] if h in candidates else existing[h]["state"]
             running = round(running + value, 4)
             rows.append(StatisticData(start=h, state=value, sum=running))
-        async_add_external_statistics(self.hass, self._make_metadata(stat_id, name, unit), rows)
-        _LOGGER.info("Reconciliation queued for %s: %d changed hours, %d rewritten rows", stat_id, len(changed), len(rows))
+        return rows
 
-    async def _revalidate_recent(self, today, area):
-        now = datetime.now(_UTC).timestamp()
-        if now < self._cache.get("v3_recheck_at", 0):
+    async def _reconcile(self, stat_id, name, unit, replacements):
+        if not replacements:
             return
-        start = today - timedelta(days=7)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
-            token = await self._get_access_token(session)
-            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            pts = dict(await self._fetch_consumption_chunk(session, headers, start.isoformat(), today.isoformat()))
-        values, costs = {}, {}
-        charges = self._cache.get("charges")
-        pending = self._cache.setdefault("consumption", {})
-        markup = float(self.config.get("fortjeneste") or 0)
-        vat = 1 + float(self.config.get("vat_percent", 25))/100
-        for i in range(7):
-            day = start + timedelta(days=i)
-            hours = self._hours(day)
-            if not all(h in pts for h in hours):
-                _LOGGER.info("Recent day %s incomplete; will retry", day)
-                continue
-            daily = {h: pts[h] for h in hours}
-            values.update(daily)
-            pending[day.isoformat()] = {h.isoformat(): v for h,v in daily.items()}
-            self._update_recent_hourly(list(daily.items()))
-            if charges:
-                try:
-                    slots = await self._prices(day, area)
-                    grid = self._parse_charges_for_date(charges, day)
-                    for h,v in daily.items():
-                        spot = sum(slots[(h+timedelta(minutes=m)).isoformat()] for m in (0,15,30,45))/4
-                        costs[h] = v*(spot+markup+grid[h.astimezone(_DK_TZ).hour])*vat
-                except Exception as err:
-                    _LOGGER.warning("Recent cost reconciliation waiting for %s: %s", day, err)
-        suffix = self.config["metering_point_id"][-4:]
-        await self._reconcile(self.stat_id_consumption, f"Eloverblik consumption (…{suffix})", "kWh", values)
-        await self._reconcile(self.stat_id_cost, f"Eloverblik total cost (…{suffix})", "DKK", costs)
-        self._cache["recent"] = self._recent_hourly_consumption
-        self._cache["v3_recheck_at"] = now + 3600
-        await self._save_watermarks()
+        recorder = get_instance(self.hass)
+        last_sum, last = await self._get_last_stat(stat_id)
+        if last is None or min(replacements) > last:
+            await self._insert(stat_id, name, unit, list(replacements.items()), last_sum, last)
+            return
+        # Include every later row and one preceding anchor, even for old gaps.
+        count = max(2, int((last-min(replacements)).total_seconds()/3600)+2)
+        stats = await recorder.async_add_executor_job(
+            lambda: get_last_statistics(self.hass, count, stat_id, True, {"sum", "state"}))
+        existing = {}
+        for row in stats.get(stat_id, []):
+            raw = row["start"]
+            stamp = (datetime.fromtimestamp(raw, _UTC) if isinstance(raw, (int,float))
+                     else raw.astimezone(_UTC) if isinstance(raw, datetime)
+                     else datetime.fromisoformat(raw).astimezone(_UTC))
+            if row.get("state") is None or row.get("sum") is None:
+                raise RuntimeError("Cannot reconcile statistics without state and sum")
+            existing[stamp] = row
+        if not existing or max(existing) != last:
+            raise RuntimeError("Incomplete recorder snapshot; retrying")
+        rows = self._merge_rows(existing, replacements)
+        if rows:
+            async_add_external_statistics(self.hass, self._make_metadata(stat_id,name,unit), rows)
+            _LOGGER.info("Reconciliation queued for %s: %s rewritten rows", stat_id,len(rows))
+
+    async def _recorded_values(self, stat_id, start, end):
+        """Read an interval from Recorder, including sparse historical rows."""
+        _, last = await self._get_last_stat(stat_id)
+        if last is None or last < start:
+            return {}
+        count = int((last-start).total_seconds() // 3600)+1
+        stats = await get_instance(self.hass).async_add_executor_job(
+            lambda: get_last_statistics(self.hass, count, stat_id, True, {"state", "sum"}))
+        result = {}
+        for row in stats.get(stat_id, []):
+            raw = row["start"]
+            stamp = (datetime.fromtimestamp(raw, _UTC) if isinstance(raw, (int,float))
+                     else raw.astimezone(_UTC) if isinstance(raw, datetime)
+                     else datetime.fromisoformat(raw).astimezone(_UTC))
+            if start <= stamp < end and row.get("state") is not None:
+                result[stamp] = float(row["state"])
+        return result
 
     async def _network_cycle(self):
         now = datetime.now(_DK_TZ)
         today = now.date()
-        yesterday = today - timedelta(days=1)
+        horizon = today-timedelta(days=_NORDPOOL_HISTORY_DAYS)
+        oldest = today-timedelta(days=_MAX_BACKFILL_DAYS)
         area = self._nordpool_area()
-        for day in (today, today+timedelta(days=1)):
-            if day > today and now.hour < 13:
-                continue
-            try:
-                await self._prices(day, area)
-            except Exception as err:
-                _LOGGER.debug("Price update for %s: %s", day, err)
-        prices = self._cache.setdefault("prices", {})
-        for key in list(prices):
-            if key < (today-timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat():
-                del prices[key]
-        cons_sum, cons_last = await self._get_last_stat(self.stat_id_consumption)
-        cost_sum, cost_last = await self._get_last_stat(self.stat_id_cost)
-        def next_day(last, horizon):
-            if last is None:
-                return today-timedelta(days=horizon)
-            day = last.astimezone(_DK_TZ).date()
-            return day+timedelta(days=1) if last == self._hours(day)[-1] else day
-        if cons_last is None:
-            # Backwards probe will set the real start; temporary far date
-            cursor = today - timedelta(days=_MAX_BACKFILL_DAYS)
-        else:
-            cursor = next_day(cons_last, _MAX_BACKFILL_DAYS)
-
-        cost_cursor = max(next_day(cost_last, _NORDPOOL_HISTORY_DAYS), today-timedelta(days=_NORDPOOL_HISTORY_DAYS))
-        self._watermarks["consumption"] = cons_last.astimezone(_DK_TZ).date().isoformat() if cons_last else None
-        self._watermarks["cost"] = cost_last.astimezone(_DK_TZ).date().isoformat() if cost_last else None
-        pending = self._cache.setdefault("consumption", {})
-        for key in list(pending):
-            if key < (today-timedelta(days=_NORDPOOL_HISTORY_DAYS)).isoformat():
-                del pending[key]
-        due = self._cache.get("charges_date") != today.isoformat()
-        missing_cost = cursor >= today and cost_cursor < today and any((cost_cursor+timedelta(days=i)).isoformat() not in pending for i in range((today-cost_cursor).days))
-        retry_at = self._cache.get("consumption_retry", 0)
-        fetch_due = now.timestamp() >= retry_at
-        if due or (fetch_due and (cursor < today or missing_cost)):
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+        suffix = self.config["metering_point_id"][-4:]
+        gaps = self._cache.setdefault("v4_missing_days", {})
+        dirty = set(self._cache.get("v5_cost_dates", []))
+        _, last = await self._get_last_stat(self.stat_id_consumption)
+        _, cost_last = await self._get_last_stat(self.stat_id_cost)
+        cursor = self._to_date(self._cache.get("v4_scan_cursor")) or (last.astimezone(_DK_TZ).date() if last else oldest)
+        cursor = max(oldest, min(cursor, today))
+        # Seed missing cost history once, including a partially imported last day.
+        if not self._cache.get("v5_cost_seeded"):
+            day = max(horizon, cost_last.astimezone(_DK_TZ).date() if cost_last else horizon)
+            while day < today:
+                dirty.add(day.isoformat())
+                day += timedelta(days=1)
+            self._cache["v5_cost_seeded"] = True
+        self._cache["v5_cost_dates"] = sorted(dirty)
+        for key in list(gaps):
+            if key < oldest.isoformat():
+                del gaps[key]
+        recent_due = now.timestamp() >= self._cache.get("v5_recent_at", 0)
+        due = []
+        for key, info in gaps.items():
+            day = date.fromisoformat(key)
+            age = (today-day).days
+            interval = 86400 if age <= 30 else 604800 if age <= 90 else 2592000
+            if 7 < age <= _MAX_BACKFILL_DAYS and now.timestamp()-info["checked"] >= interval:
+                due.append((info["checked"], day))
+        failures = []
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
+            if recent_due or cursor < today or due or self._cache.get("charges_date") != today.isoformat():
                 token = await self._get_access_token(session)
-                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-                if due:
-                    async with session.post(f"{ELOVERBLIK_BASE}/meteringpoints/meteringpoint/getcharges", headers=headers, json={"meteringPoints":{"meteringPoint":[self.config["metering_point_id"]]}}) as resp:
-                        resp.raise_for_status()
-                        charges = await resp.json()
-                    if not isinstance(charges, dict) or not charges.get("result"):
-                        raise RuntimeError("Empty tariff response")
-                    self._cache["charges"] = charges
-                    self._cache["charges_date"] = today.isoformat()
-                    await self._save_watermarks()
-                if fetch_due:
-                    # Backwards probe when no history yet: walk back until no data
-                    if cons_last is None:
-                        earliest = yesterday
-                        step = timedelta(days=90)
-                        for _ in range(12):  # safety ~3 years
-                            probe_end = earliest
-                            probe_start = max(probe_end - step, today - timedelta(days=_MAX_BACKFILL_DAYS))
-                            _LOGGER.info("Probing backwards %s to %s", probe_start, probe_end)
-                            pts = await self._fetch_consumption_chunk(
-                                session, headers, probe_start.isoformat(), probe_end.isoformat()
-                            )
-                            if not pts:
-                                break
-                            earliest = probe_start
-                            if probe_start <= today - timedelta(days=_MAX_BACKFILL_DAYS):
-                                break
-                            await asyncio.sleep(_REQUEST_PAUSE)
-                        cursor = earliest
-                        _LOGGER.info("Backwards probe finished; earliest data date %s", cursor)
-
-                    # Start at the oldest missing date; never probe and refetch.
-                    start = min(cursor, cost_cursor) if missing_cost else cursor
-
-                    # Limit work per cycle, preserving responsiveness and API quota.
-                    for _ in range(4):
-                        if start >= today:
-                            break
-                        end = min(start+timedelta(days=self._chunk_days), today)
-                        _LOGGER.info("Fetching consumption %s to %s (exclusive)", start, end)
+                headers = {"Authorization": f"Bearer {token}", "Content-Type":"application/json"}
+                async def fetch(start, end):
+                    try:
                         pts = dict(await self._fetch_consumption_chunk(session, headers, start.isoformat(), end.isoformat()))
-                        day = start
-                        blocked = False
-                        while day < end:
-                            hours = self._hours(day)
-                            complete = all(h in pts and math.isfinite(pts[h]) for h in hours)
-                            if not complete:
-                                # Empty leading days are allowed only before the first recorded day.
-                                if cons_last is None and not any(h in pts for h in hours) and day < yesterday:
-                                    day += timedelta(days=1)
-                                    continue
-                                blocked = True
-                                break
-                            rows = [(h, pts[h]) for h in hours]
-                            if day >= today-timedelta(days=_NORDPOOL_HISTORY_DAYS):
-                                pending[day.isoformat()] = {h.isoformat(): v for h,v in rows}
-                            if day >= cursor:
-                                cons_sum, cons_last = await self._insert(self.stat_id_consumption, f"Eloverblik consumption (…{self.config['metering_point_id'][-4:]})", "kWh", rows, cons_sum, cons_last)
-                                self._watermarks["consumption"] = day.isoformat()
-                                self._update_recent_hourly(rows)
-                                self._cache["recent"] = self._recent_hourly_consumption
-                            day += timedelta(days=1)
-                        await self._save_watermarks()
-                        _LOGGER.info("Consumption chunk: %s hourly values, watermark %s", len(pts), self._watermarks.get("consumption"))
-                        if blocked:
-                            self._cache["consumption_retry"] = now.timestamp()+3600
-                            break
-                        start = end
-                        await asyncio.sleep(_REQUEST_PAUSE)
+                    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError, ValueError) as err:
+                        if isinstance(err, aiohttp.ClientResponseError) and err.status in (401,429,503):
+                            raise
+                        failures.append(err)
+                        _LOGGER.warning("V6 consumption %s to %s failed: %s", start,end,err)
+                        return False
+                    values = {}
+                    compare_start = max(start, horizon)
+                    recorded = (await self._recorded_values(self.stat_id_consumption,
+                                self._hours(compare_start)[0], self._hours(end)[0])
+                                if compare_start < end else {})
+                    day = start
+                    while day < end:
+                        hours = self._hours(day)
+                        daily = {h:pts[h] for h in hours if h in pts}
+                        values.update(daily)
+                        missing = [h.isoformat() for h in hours if h not in daily]
+                        if missing:
+                            gaps[day.isoformat()] = {"hours":missing,"checked":now.timestamp()}
+                        else:
+                            gaps.pop(day.isoformat(),None)
+                        if day >= horizon and any(h not in recorded or abs(round(v, 4)-recorded[h]) > 0.00005 for h, v in daily.items()):
+                            dirty.add(day.isoformat())
+                            self._cache.get("v5_cost_attempts", {}).pop(day.isoformat(), None)
+                        day += timedelta(days=1)
+                    # Persist cost work before committing consumption, so a restart can recover.
+                    self._cache["v5_cost_dates"] = sorted(dirty)
                     await self._save_watermarks()
+                    await self._reconcile(self.stat_id_consumption,f"Eloverblik consumption (…{suffix})","kWh",values)
+                    await get_instance(self.hass).async_block_till_done()
+                    if values:
+                        _, latest = await self._get_last_stat(self.stat_id_consumption)
+                        if latest and max(values).astimezone(_DK_TZ).date() == latest.astimezone(_DK_TZ).date():
+                            self._update_recent_hourly(list(values.items()))
+                            self._cache["recent"] = self._recent_hourly_consumption
+                    await self._save_watermarks()
+                    await asyncio.sleep(_REQUEST_PAUSE)
+                    return True
+                if recent_due:
+                    recent_start = today-timedelta(days=7)
+                    if await fetch(recent_start,today):
+                        self._cache["v5_recent_at"] = now.timestamp()+3600
+                        if cursor >= recent_start:
+                            cursor = today
+                    else:
+                        # Preserve the known working single-day request as a fallback.
+                        await fetch(today-timedelta(days=1),today)
+                if cursor < today-timedelta(days=7):
+                    # Discover available history during the import itself. Empty
+                    # ranges do not prove that earlier/later measurements are absent.
+                    end = min(cursor+timedelta(days=_FETCH_CHUNK_DAYS),today-timedelta(days=7))
+                    if await fetch(cursor,end):
+                        cursor = end
+                if due and cursor >= today-timedelta(days=7):
+                    day = min(due)[1]
+                    await fetch(day,day+timedelta(days=1))
+                self._cache["v4_scan_cursor"] = cursor.isoformat()
+                await self._save_watermarks()
+                if self._cache.get("charges_date") != today.isoformat():
+                    url = f"{ELOVERBLIK_BASE}/meteringpoints/meteringpoint/getcharges"
+                    body = {"meteringPoints":{"meteringPoint":[self.config["metering_point_id"]]}}
+                    try:
+                        _LOGGER.info("Eloverblik POST %s body=%s",url,body)
+                        async with session.post(url,headers=headers,json=body) as resp:
+                            resp.raise_for_status()
+                            charges = await resp.json()
+                        if not charges.get("result") or charges["result"][0].get("success") is False:
+                            raise RuntimeError("Invalid tariff response")
+                        self._cache.update(charges=charges,charges_date=today.isoformat())
+                    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as err:
+                        failures.append(err)
         charges = self._cache.get("charges")
         if charges:
             markup = float(self.config.get("fortjeneste") or 0)
             vat = 1+float(self.config.get("vat_percent",25))/100
-            for _ in range(10):
-                if cost_cursor >= today:
-                    break
-                key = cost_cursor.isoformat()
-                values = pending.get(key)
+            costs = {}
+            done = set()
+            attempts = self._cache.setdefault("v5_cost_attempts", {})
+            eligible = [k for k in dirty if now.timestamp() >= attempts.get(k, 0)]
+            batch = sorted(eligible, reverse=True)[:10]
+            valid_days = [date.fromisoformat(k) for k in batch if horizon <= date.fromisoformat(k) < today]
+            recorded = (await self._recorded_values(self.stat_id_consumption,
+                        self._hours(min(valid_days))[0], self._hours(max(valid_days)+timedelta(days=1))[0])
+                        if valid_days else {})
+            for key in batch:
+                attempts[key] = now.timestamp()+3600
+                day = date.fromisoformat(key)
+                if day < horizon or day >= today:
+                    done.add(key)
+                    continue
+                hours = self._hours(day)
+                values = {h: recorded[h] for h in hours if h in recorded}
                 if not values:
-                    break
+                    continue
                 try:
-                    slots = await self._prices(cost_cursor, area)
+                    slots = await self._prices(day,area)
+                    grid = self._parse_charges_for_date(charges,day)
+                    daily = {h:v*(sum(slots[(h+timedelta(minutes=m)).isoformat()] for m in (0,15,30,45))/4+markup+grid[h.astimezone(_DK_TZ).hour])*vat for h,v in values.items()}
+                    costs.update(daily)
+                    done.add(key)
                 except Exception as err:
-                    _LOGGER.warning("Cost import waiting for prices on %s: %s", key, err)
-                    break
-                grid = self._parse_charges_for_date(charges, cost_cursor)
-                rows = []
-                for h in self._hours(cost_cursor):
-                    spot = sum(slots[(h+timedelta(minutes=m)).isoformat()] for m in (0,15,30,45))/4
-                    rows.append((h, values[h.isoformat()]*(spot+markup+grid[h.astimezone(_DK_TZ).hour])*vat))
-                cost_sum, cost_last = await self._insert(self.stat_id_cost, f"Eloverblik total cost (…{self.config['metering_point_id'][-4:]})", "DKK", rows, cost_sum, cost_last)
-                self._watermarks["cost"] = key
-                await self._save_watermarks()
-                _LOGGER.info("Cost imported for %s", key)
-                cost_cursor += timedelta(days=1)
+                    _LOGGER.warning("V6 cost waiting for %s: %s",key,err)
+            await self._reconcile(self.stat_id_cost,f"Eloverblik total cost (…{suffix})","DKK",costs)
+            await get_instance(self.hass).async_block_till_done()
+            dirty -= done
+            for key in done:
+                attempts.pop(key, None)
+        self._cache["v5_cost_dates"] = sorted(dirty)
+        for key in list(self._cache.get("prices",{})):
+            if key < horizon.isoformat():
+                del self._cache["prices"][key]
+        for key,stat in (("consumption",self.stat_id_consumption),("cost",self.stat_id_cost)):
+            _, stamp = await self._get_last_stat(stat)
+            self._watermarks[key] = stamp.astimezone(_DK_TZ).date().isoformat() if stamp else None
         await self._save_watermarks()
-        if cons_last and cons_last.astimezone(_DK_TZ).date() >= today-timedelta(days=7):
-            await self._revalidate_recent(today, area)
+        _LOGGER.info("V6 scan=%s; missing days=%s; pending cost dates=%s",cursor,len(gaps),len(dirty))
+        if failures:
+            raise failures[0]
+        return cursor < today-timedelta(days=7) or any(now.timestamp() >= self._cache.get("v5_cost_attempts", {}).get(k, 0) for k in dirty) and bool(charges)
 
     async def _async_update_data(self):
         if not self._loaded:
