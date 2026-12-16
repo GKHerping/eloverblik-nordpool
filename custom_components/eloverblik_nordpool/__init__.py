@@ -207,7 +207,11 @@ class EloverblikCoordinator(DataUpdateCoordinator):
             return []
 
         if result[0].get("success") is not True:
-            raise RuntimeError(f"Eloverblik error {result[0].get('errorCode')}: {result[0].get('errorText')}")
+            code = result[0].get("errorCode")
+            if code in (30015, 30018):
+                _LOGGER.info("No data for %s–%s (Eloverblik %s); skipping", from_date, to_date, code)
+                return []
+            raise RuntimeError(f"Eloverblik error {code}: {result[0].get('errorText')}")
 
         market_doc = result[0].get("MyEnergyData_MarketDocument") or {}
         time_series = market_doc.get("TimeSeries") or []
@@ -480,19 +484,13 @@ class EloverblikCoordinator(DataUpdateCoordinator):
     def _make_metadata(
         self, stat_id: str, name: str, unit: str
     ) -> StatisticMetaData:
-        unit_class: str | None
-        if unit in ("kWh", "Wh", "MWh", "GJ"):
-            unit_class = "energy"
-        else:
-            unit_class = None
-
         return StatisticMetaData(
+            has_mean=False,
             has_sum=True,
             mean_type=StatisticMeanType.NONE,
             name=name,
             source=DOMAIN,
             statistic_id=stat_id,
-            unit_class=unit_class,
             unit_of_measurement=unit,
             unit_class="energy" if unit == "kWh" else None,
         )
@@ -738,7 +736,12 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                 return today-timedelta(days=horizon)
             day = last.astimezone(_DK_TZ).date()
             return day+timedelta(days=1) if last == self._hours(day)[-1] else day
-        cursor = next_day(cons_last, _MAX_BACKFILL_DAYS)
+        if cons_last is None:
+            # Backwards probe will set the real start; temporary far date
+            cursor = today - timedelta(days=_MAX_BACKFILL_DAYS)
+        else:
+            cursor = next_day(cons_last, _MAX_BACKFILL_DAYS)
+
         cost_cursor = max(next_day(cost_last, _NORDPOOL_HISTORY_DAYS), today-timedelta(days=_NORDPOOL_HISTORY_DAYS))
         self._watermarks["consumption"] = cons_last.astimezone(_DK_TZ).date().isoformat() if cons_last else None
         self._watermarks["cost"] = cost_last.astimezone(_DK_TZ).date().isoformat() if cost_last else None
@@ -764,8 +767,29 @@ class EloverblikCoordinator(DataUpdateCoordinator):
                     self._cache["charges_date"] = today.isoformat()
                     await self._save_watermarks()
                 if fetch_due:
+                    # Backwards probe when no history yet: walk back until no data
+                    if cons_last is None:
+                        earliest = yesterday
+                        step = timedelta(days=90)
+                        for _ in range(12):  # safety ~3 years
+                            probe_end = earliest
+                            probe_start = max(probe_end - step, today - timedelta(days=_MAX_BACKFILL_DAYS))
+                            _LOGGER.info("Probing backwards %s to %s", probe_start, probe_end)
+                            pts = await self._fetch_consumption_chunk(
+                                session, headers, probe_start.isoformat(), probe_end.isoformat()
+                            )
+                            if not pts:
+                                break
+                            earliest = probe_start
+                            if probe_start <= today - timedelta(days=_MAX_BACKFILL_DAYS):
+                                break
+                            await asyncio.sleep(_REQUEST_PAUSE)
+                        cursor = earliest
+                        _LOGGER.info("Backwards probe finished; earliest data date %s", cursor)
+
                     # Start at the oldest missing date; never probe and refetch.
                     start = min(cursor, cost_cursor) if missing_cost else cursor
+
                     # Limit work per cycle, preserving responsiveness and API quota.
                     for _ in range(4):
                         if start >= today:
